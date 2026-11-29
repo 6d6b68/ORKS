@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { checksum, mint, parse, randomBase62 } from "../src/orks.js";
+import { instructions } from "../src/instructions.js";
 
 test("ASF reference vector", () => assert.equal(checksum("0".repeat(27)), "2MvMGi"));
 
@@ -54,4 +55,14 @@ test("random characters cover the whole alphabet without bias toward low digits"
   for (const ch of sample) counts.set(ch, (counts.get(ch) ?? 0) + 1);
   assert.equal(counts.size, 62);
   for (const [ch, n] of counts) assert.ok(n > 280 && n < 520, `${ch} appeared ${n} times (expected ~400)`);
+});
+
+test("walkthrough names every endpoint and uses the configured base URL", () => {
+  const text = instructions({ base: "https://issuer.example", delay: 600, ttl: 86400 });
+  for (const path of ["/.well-known/api-key-config", "/orks/revoke", "/orks/introspect", "/demo/keys",
+    "/demo/resource", "/demo/owner/cancel", "/demo/owner/expedite"]) {
+    assert.ok(text.includes(path), path);
+  }
+  assert.ok(text.includes("B=https://issuer.example\n"));
+  assert.ok(text.includes("10 minutes") && text.includes("24 hours"));
 });

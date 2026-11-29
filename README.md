@@ -7,7 +7,18 @@ Open standard API Spec - ORKS (Open Revocable Key Standard)
 
 *Figure: how a leaked ORKS key gets found, reported, and shut off.*
 
-**Try it:** a live demo issuer runs at <https://orks-demo.6d6b68.workers.dev> ([source](worker/), [Python reference](poc/)). Keys it mints guard nothing and expire after 24 hours.
+## Try the live demo
+
+A demo issuer runs at **<https://orks-demo.6d6b68.workers.dev>**. Open it for a step-by-step walkthrough, or start here (needs `curl` and `jq`):
+
+```sh
+B=https://orks-demo.6d6b68.workers.dev
+KEY=$(curl -s -X POST $B/demo/keys -d '{}' | jq -r .key)      # mint a throwaway key
+curl -s -X POST $B/orks/revoke -d "{\"key\":\"$KEY\"}"         # report it, as anyone who found it could
+curl -s -X POST $B/orks/introspect -d "{\"key\":\"$KEY\"}"     # it is now quarantined, then revoked
+```
+
+Keys it mints guard nothing and expire after 24 hours. Full walkthrough and endpoint list: [`worker/README.md`](worker/README.md#try-it). Readable Python reference: [`poc/`](poc/).
 
 
 # Open Revocable Key Standard (ORKS)

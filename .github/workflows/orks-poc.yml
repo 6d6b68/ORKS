@@ -67,4 +67,5 @@ jobs:
           npx wrangler dev --port 8787 --var QUARANTINE_DELAY_SECONDS:5 > "$RUNNER_TEMP/wrangler.log" 2>&1 & pid=$!
           for _ in $(seq 1 60); do curl -fsS -o /dev/null http://127.0.0.1:8787/ && break; sleep 1; done
           python3 ../poc/demo.py http://127.0.0.1:8787 || { tail -n 40 "$RUNNER_TEMP/wrangler.log"; exit 1; }
+          curl -fsS http://127.0.0.1:8787/ | grep -q 'POST /orks/revoke'   # walkthrough is served at /
           kill "$pid"
