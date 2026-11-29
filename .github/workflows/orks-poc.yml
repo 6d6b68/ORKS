@@ -1,0 +1,59 @@
+name: ORKS PoC
+
+# Runs the proof-of-concept issuer in poc/ on a GitHub-hosted runner.
+#   push / pull_request : unit tests, end-to-end demo on localhost, 0-minute public smoke test
+#   Run workflow        : the same, then keeps the issuer reachable over HTTPS for up to 60 minutes
+# The job summary shows the demo results and, for manual runs, the public URL.
+
+on:
+  push:
+    branches: [main]
+    paths: ["poc/**", ".github/workflows/orks-poc.yml"]
+  pull_request:
+    paths: ["poc/**", ".github/workflows/orks-poc.yml"]
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: "Minutes to keep the public endpoint up (0-60)"
+        type: number
+        default: 15
+      quarantine_seconds:
+        description: "Quarantine delay on the public instance, in seconds"
+        type: number
+        default: 120
+
+permissions:
+  contents: read
+
+concurrency:
+  group: orks-poc-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  poc:
+    runs-on: ubuntu-latest
+    timeout-minutes: 70
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Unit tests (key format, checksum vectors)
+        run: python3 -m unittest discover -s poc -v
+
+      - name: End-to-end demo on the runner
+        env:
+          ORKS_QUARANTINE_DELAY_SECONDS: "5"
+        run: |
+          python3 poc/server.py & pid=$!
+          for _ in $(seq 1 20); do curl -fsS -o /dev/null http://127.0.0.1:8080/ && break; sleep 0.5; done
+          python3 poc/demo.py http://127.0.0.1:8080
+          kill "$pid"
+
+      - name: Public endpoint (Cloudflare quick tunnel)
+        # The tunnel is a third-party service: only a manual run fails if it is unavailable.
+        continue-on-error: ${{ github.event_name != 'workflow_dispatch' }}
+        env:
+          HOLD_MINUTES: ${{ inputs.minutes || 0 }}
+          QUARANTINE_SECONDS: ${{ inputs.quarantine_seconds || 120 }}
+        run: bash poc/live.sh
