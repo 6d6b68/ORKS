@@ -1,0 +1,70 @@
+name: ORKS PoC
+
+# Tests both implementations of the ORKS v0.2 demo issuer on every change:
+#   reference : poc/     Python, standard library only, localhost
+#   worker    : worker/  Cloudflare Worker + Durable Object (the hosted demo)
+# Each job starts the issuer on the runner and walks the full flow with poc/demo.py;
+# results are in the run summary. Nothing here uses secrets or leaves the runner.
+
+on:
+  push:
+    branches: [main]
+    paths: ["poc/**", "worker/**", ".github/workflows/orks-poc.yml"]
+  pull_request:
+    paths: ["poc/**", "worker/**", ".github/workflows/orks-poc.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: orks-poc-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  reference:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Unit tests (key format, checksum vectors)
+        run: python3 -m unittest discover -s poc -v
+      - name: End-to-end demo
+        env:
+          ORKS_QUARANTINE_DELAY_SECONDS: "5"
+        run: |
+          python3 poc/server.py & pid=$!
+          for _ in $(seq 1 20); do curl -fsS -o /dev/null http://127.0.0.1:8080/ && break; sleep 0.5; done
+          python3 poc/demo.py http://127.0.0.1:8080
+          kill "$pid"
+
+  worker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: worker
+    env:
+      WRANGLER_SEND_METRICS: "false"
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: worker/package-lock.json
+      - run: npm ci
+      - name: Unit tests (key format, checksum vectors)
+        run: npm test
+      - name: Bundle check
+        run: npx wrangler deploy --dry-run
+      - name: End-to-end demo against the Worker running locally
+        run: |
+          npx wrangler dev --port 8787 --var QUARANTINE_DELAY_SECONDS:5 > "$RUNNER_TEMP/wrangler.log" 2>&1 & pid=$!
+          for _ in $(seq 1 60); do curl -fsS -o /dev/null http://127.0.0.1:8787/ && break; sleep 1; done
+          python3 ../poc/demo.py http://127.0.0.1:8787 || { tail -n 40 "$RUNNER_TEMP/wrangler.log"; exit 1; }
+          kill "$pid"
