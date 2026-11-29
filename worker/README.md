@@ -16,13 +16,97 @@ The issuer hostname is whatever the request arrived on, so `workers.dev` needs n
 
 ## Try it
 
+The same walkthrough is served by the demo itself: open <https://orks-demo.6d6b68.workers.dev> in a browser, or `curl` it. Commands need `curl` and `jq`. Keys minted here guard nothing and expire after 24 hours.
+
+**1. Set up**
+
 ```sh
 B=https://orks-demo.6d6b68.workers.dev
+
+# What a scanner fetches after reading the issuer out of a leaked key
 curl -s $B/.well-known/api-key-config
-KEY=$(curl -s -X POST $B/demo/keys -d '{}' | jq -r .key)
-curl -s -X POST $B/orks/revoke -d "{\"key\":\"$KEY\",\"reason\":\"found_in_public_repository\"}"
+
+# Mint a throwaway key. The owner token is shown once; keep it for step 4.
+RESP=$(curl -s -X POST $B/demo/keys -d '{}')
+KEY=$(echo "$RESP" | jq -r .key); OWNER=$(echo "$RESP" | jq -r .owner_token)
+echo $KEY
+
+# The key works: read and write both return 200
+curl -s $B/demo/resource -H "Authorization: Bearer $KEY"
+curl -s -X POST $B/demo/resource -H "Authorization: Bearer $KEY"
+```
+
+**2. Report the leak.** No authentication: holding the key is the authorization.
+
+```sh
+# Ask for immediate revocation. An unauthenticated caller is downgraded to quarantine.
+curl -s -X POST $B/orks/revoke \
+  -d "{\"key\":\"$KEY\",\"mode\":\"immediate\",\"reason\":\"found_in_public_repository\"}"
+
+# State is "quarantined", with hard_revoke_at 10 minutes out
 curl -s -X POST $B/orks/introspect -d "{\"key\":\"$KEY\"}"
 ```
+
+**3. See what quarantine does**
+
+```sh
+# Reads still work (200); writes are refused (403 read_only)
+curl -s $B/demo/resource -H "Authorization: Bearer $KEY"
+curl -s -X POST $B/demo/resource -H "Authorization: Bearer $KEY"
+```
+
+Wait 10 minutes and introspect again: the key is `revoked` and gets `401` everywhere. Quarantine always ends in revocation unless the owner cancels it.
+
+**4. Owner controls**, using the owner token from step 1
+
+```sh
+# Cancel without acknowledging the leak: 400, with the evidence from the report
+curl -s -X POST $B/demo/owner/cancel -H "Authorization: Bearer $OWNER" -d "{\"key\":\"$KEY\"}"
+
+# Cancel for real: add "acknowledge_leak": true. Or revoke now instead of waiting:
+curl -s -X POST $B/demo/owner/expedite -H "Authorization: Bearer $OWNER" -d "{\"key\":\"$KEY\"}"
+```
+
+**5. Task-scoped keys for agents**
+
+```sh
+# A key minted with self_revoke: immediate is revoked at once by whoever holds it
+TASK=$(curl -s -X POST $B/demo/keys -d '{"self_revoke":"immediate"}' | jq -r .key)
+curl -s -X POST $B/orks/revoke -d "{\"key\":\"$TASK\",\"reason\":\"task_complete\"}"
+```
+
+**6. Things that should not work**
+
+```sh
+# A partial key is rejected: 400
+curl -s -X POST $B/orks/revoke -d "{\"key\":\"${KEY:0:40}\"}"
+
+# A well-formed key this issuer never issued gets the same 200 "accepted" as a real
+# one, so the endpoint cannot be used to test whether a key is valid
+curl -s -X POST $B/orks/revoke \
+  -d '{"key":"orks_api.example.com_4Zq9mLpX2vR7tK1sB8nW3cD6fH0jY5aE_15KzgI"}'
+
+# Minting is limited to 5 a minute per client, so this loop ends in 429s.
+# Run it last: it uses up your mint budget for the next minute.
+for i in 1 2 3 4 5 6; do curl -s -o /dev/null -w '%{http_code} ' -X POST $B/demo/keys -d '{}'; done; echo
+```
+
+### Endpoints
+
+| | Endpoint | Body | Auth |
+|---|---|---|---|
+| ORKS | `GET /.well-known/api-key-config` | | none |
+| ORKS | `POST /orks/revoke` | `key`, optional `mode`, `reason`, `evidence_url`, `reporter_contact` | none (the key itself) |
+| ORKS | `POST /orks/introspect` | `key` | none (the key itself) |
+| Demo | `GET /` | | none; plain-text walkthrough, or a JSON index with `Accept: application/json` |
+| Demo | `POST /demo/keys` | optional `self_revoke: "immediate"` | none; returns `key` and `owner_token` |
+| Demo | `GET` / `POST /demo/resource` | | `Authorization: Bearer <key>`; a read / a write on a stand-in API |
+| Demo | `POST /demo/owner/cancel` | `key`, `acknowledge_leak: true` | `Authorization: Bearer <owner_token>` |
+| Demo | `POST /demo/owner/expedite` | `key` | `Authorization: Bearer <owner_token>` |
+
+Limits: 60 requests and 5 mints per minute per client; request bodies up to 4 KB.
+
+To run the whole flow as one pass/fail check: `python3 ../poc/demo.py https://orks-demo.6d6b68.workers.dev`.
 
 Local: `npm ci && npm test && npx wrangler dev`, then `python3 ../poc/demo.py http://127.0.0.1:8787`.
 

@@ -4,6 +4,7 @@
 //   GET  /.well-known/api-key-config   discovery (§4)
 //   POST /orks/revoke                  unauthenticated revocation (§5, §6)
 //   POST /orks/introspect              key state (§7)
+//   GET  /                             plain-text walkthrough (JSON index with Accept: application/json)
 //
 // Demo scaffolding (not part of ORKS)
 //   POST /demo/keys                    mint a throwaway key; returns the key and its owner token once
@@ -15,6 +16,7 @@
 
 import { DurableObject } from "cloudflare:workers";
 import { mint, parse, randomBase62 } from "./orks.js";
+import { instructions } from "./instructions.js";
 
 const MAX_BODY = 4096;
 const ACTIVE = "active", QUARANTINED = "quarantined", REVOKED = "revoked";
@@ -148,14 +150,24 @@ async function handle(request, env) {
       return json(200, discovery(cfg), { "Cache-Control": "public, max-age=3600" });
     }
     if (path === "/") {
-      return json(200, {
-        service: "ORKS v0.2 demo issuer. Keys minted here guard nothing and expire on their own.",
-        spec: "https://github.com/6d6b68/ORKS",
-        discovery: `${cfg.base}/.well-known/api-key-config`,
-        try: ["POST /demo/keys", "GET /demo/resource", "POST /orks/revoke", "POST /orks/introspect"],
+      if ((request.headers.get("Accept") ?? "").includes("application/json")) {
+        return json(200, {
+          service: "ORKS v0.2 demo issuer. Keys minted here guard nothing and expire on their own.",
+          spec: "https://github.com/6d6b68/ORKS",
+          instructions: `${cfg.base}/`,
+          discovery: `${cfg.base}/.well-known/api-key-config`,
+          endpoints: [
+            "GET /.well-known/api-key-config", "POST /orks/revoke", "POST /orks/introspect",
+            "POST /demo/keys", "GET /demo/resource", "POST /demo/resource",
+            "POST /demo/owner/cancel", "POST /demo/owner/expedite",
+          ],
+        });
+      }
+      return new Response(instructions(cfg), {
+        headers: { ...HEADERS, "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "public, max-age=300" },
       });
     }
-    if (path !== "/demo/resource") return json(404, { error: "not_found" });
+    if (path !== "/demo/resource") return json(404, { error: "not_found", instructions: `${cfg.base}/` });
   } else if (method !== "POST") {
     return json(405, { error: "method_not_allowed" }, { Allow: "GET, HEAD, POST, OPTIONS" });
   }
@@ -178,7 +190,7 @@ async function handle(request, env) {
   if (method !== "POST") return json(405, { error: "method_not_allowed" }, { Allow: "POST" });
 
   const routes = ["/orks/revoke", "/orks/introspect", "/demo/keys", "/demo/owner/cancel", "/demo/owner/expedite"];
-  if (!routes.includes(path)) return json(404, { error: "not_found" });
+  if (!routes.includes(path)) return json(404, { error: "not_found", instructions: `${cfg.base}/` });
 
   const body = await readJson(request);
   if (!body) return json(400, { error: "invalid_request", detail: `JSON object body required (max ${MAX_BODY} bytes)` });
