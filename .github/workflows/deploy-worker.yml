@@ -67,9 +67,12 @@ jobs:
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          ORKS_DEMO_URL: ${{ vars.ORKS_DEMO_URL }}
+        shell: bash # pipefail: a failed deploy must fail the step, not be hidden by tee
         run: |
-          npx wrangler deploy | tee "$RUNNER_TEMP/deploy.log"
+          npx wrangler deploy 2>&1 | tee "$RUNNER_TEMP/deploy.log"
           url=$(grep -oE 'https://[a-z0-9.-]+\.workers\.dev' "$RUNNER_TEMP/deploy.log" | head -n1 || true)
+          if [[ -z $url && -z $ORKS_DEMO_URL ]]; then echo "::error::deploy printed no workers.dev URL"; exit 1; fi
           echo "url=$url" >> "$GITHUB_OUTPUT"
 
       - name: Verify the live endpoint
