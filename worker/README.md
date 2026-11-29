@@ -2,13 +2,27 @@
 
 The always-on version of the proof of concept in [`../poc`](../poc): the same API, on a Worker with a SQLite-backed Durable Object for state. It fits the Workers free plan.
 
+**Live: https://orks-demo.6d6b68.workers.dev**
+
 ## Deploy
 
-1. In Cloudflare, create an API token from the **Edit Cloudflare Workers** template, limited to the one account. Open **Workers & Pages** once so the account has a `workers.dev` subdomain.
-2. In this repository: **Settings → Environments → New environment** named `demo`. Limit it to the `main` branch, then add the secrets `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`.
-3. Merge to `main`, or run **Actions → Deploy ORKS demo Worker**. The workflow tests, deploys, then runs `poc/demo.py` against the live URL and reports it in the run summary.
+Cloudflare's GitHub integration (Workers Builds) deploys this folder on every push to `main`. No API token is stored in GitHub.
 
-The issuer hostname is whatever the request arrived on, so it works at `orks-demo.<subdomain>.workers.dev` with no configuration. For a custom domain, add the route in `wrangler.jsonc`, set `ISSUER` to that hostname, and set the repository variable `ORKS_DEMO_URL`.
+Settings on the Cloudflare side (Worker → Settings → Builds): repository `6d6b68/ORKS`, branch `main`, root directory `worker`, no build command, deploy command `npx wrangler deploy`, non-production branch builds off. The Worker's name there must match `name` in `wrangler.jsonc` (`orks-demo`).
+
+After each push that touches `worker/`, the **Verify live ORKS demo** workflow waits for that deploy and runs `poc/demo.py` against the live URL.
+
+The issuer hostname is whatever the request arrived on, so `workers.dev` needs no configuration. For a custom domain, add the route in `wrangler.jsonc`, set `ISSUER` to that hostname, and set the repository variable `ORKS_DEMO_URL`.
+
+## Try it
+
+```sh
+B=https://orks-demo.6d6b68.workers.dev
+curl -s $B/.well-known/api-key-config
+KEY=$(curl -s -X POST $B/demo/keys -d '{}' | jq -r .key)
+curl -s -X POST $B/orks/revoke -d "{\"key\":\"$KEY\",\"reason\":\"found_in_public_repository\"}"
+curl -s -X POST $B/orks/introspect -d "{\"key\":\"$KEY\"}"
+```
 
 Local: `npm ci && npm test && npx wrangler dev`, then `python3 ../poc/demo.py http://127.0.0.1:8787`.
 
@@ -16,7 +30,7 @@ Local: `npm ci && npm test && npx wrangler dev`, then `python3 ../poc/demo.py ht
 
 | Concern | Handling |
 |---|---|
-| Secrets | None. The Worker has no credentials to leak; the deploy token lives in a branch-restricted GitHub environment. |
+| Secrets | None. The Worker has no credentials to leak, and deploys run through Cloudflare's GitHub integration, so no deploy token exists. |
 | Key storage | Keys and owner tokens are validated and hashed in the Worker. The Durable Object stores SHA-256 digests only. Nothing logs a key. |
 | Owner controls (§6.3) | Each key gets its own 256-bit owner token, shown once at mint. Wrong token and unknown key return the same `401`. |
 | Enumeration (§5.2) | Full key and valid checksum required before any lookup; unknown and already-revoked keys get an identical `200 accepted`. |
