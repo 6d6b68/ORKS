@@ -21,7 +21,7 @@ rows, failures = [], 0
 
 
 def call(method, path, body=None, bearer=None):
-    req = urllib.request.Request(BASE + path, method=method)
+    req = urllib.request.Request(BASE + path, method=method, headers={"User-Agent": "orks-demo/0.2"})
     data = None
     if body is not None:
         data = json.dumps(body).encode()
@@ -103,6 +103,22 @@ s2, body, _ = call("POST", "/orks/introspect", {"key": task_key})
 step("Agent self-revokes a `self_revoke: immediate` key (sent as a `secret-token:` URI)", "`immediate`; `revoked`",
      f"`{rev.get('mode_applied')}`; `{body.get('state')}`",
      rev.get("mode_applied") == "immediate" and body.get("state") == "revoked")
+
+# 7. Owner controls: cancel needs the owner's token and an explicit acknowledgment; expedite revokes now
+s, minted, _ = call("POST", "/demo/keys", {})
+owned, owner_token = minted["key"], minted["owner_token"]
+call("POST", "/orks/revoke", {"key": owned, "reason": "found_in_public_repository"})
+s_bad, _, _ = call("POST", "/demo/owner/cancel", {"key": owned, "acknowledge_leak": True}, bearer="not-the-owner")
+s_noack, body, _ = call("POST", "/demo/owner/cancel", {"key": owned}, bearer=owner_token)
+s_ok, cancelled, _ = call("POST", "/demo/owner/cancel", {"key": owned, "acknowledge_leak": True}, bearer=owner_token)
+step("Owner cancels quarantine", "wrong token 401; no acknowledgment 400; then `active`",
+     f"{s_bad}; {s_noack} `{body.get('error')}`; `{cancelled.get('state')}`",
+     (s_bad, s_noack, s_ok) == (401, 400, 200) and cancelled.get("state") == "active")
+call("POST", "/orks/revoke", {"key": owned})
+s, body, _ = call("POST", "/demo/owner/expedite", {"key": owned}, bearer=owner_token)
+su, _, _ = call("GET", "/demo/resource", bearer=owned)
+step("Key is reported again; owner expedites", "`revoked`; key refused with 401", f"`{body.get('state')}`; {su}",
+     body.get("state") == "revoked" and su == 401)
 
 out = [f"### ORKS end-to-end demo against `{BASE}`", "",
        "| # | Step | Spec requires | Observed | Result |", "|---|---|---|---|---|"]

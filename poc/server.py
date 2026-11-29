@@ -7,17 +7,18 @@ Spec endpoints
   POST /orks/introspect              key state (§7)
 
 Demo-only scaffolding (not part of ORKS)
-  POST /demo/keys                    mint a throwaway key
+  POST /demo/keys                    mint a throwaway key; returns the key and its owner token once
   GET|POST /demo/resource            a "protected API" so the effect of each state is visible
-  POST /demo/owner/{cancel,expedite} owner controls (§6.3), authenticated with ORKS_OWNER_TOKEN
+  POST /demo/owner/{cancel,expedite} owner controls (§6.3), authenticated with the key's owner token
+
+This is the readable reference for local use; it listens on 127.0.0.1 only. The hosted demo is
+the Cloudflare Worker in ../worker, which implements the same API.
 
 Configuration (environment)
   PORT                            default 8080
   ORKS_ISSUER                     hostname placed in minted keys (default "localhost")
   ORKS_BASE_URL                   public origin (default http://127.0.0.1:$PORT)
   ORKS_QUARANTINE_DELAY_SECONDS   default 86400, capped at 259200 (72h, §6.2)
-  ORKS_OWNER_TOKEN                random if unset; printed at startup
-  ORKS_TRUST_PROXY                "1" to rate-limit on CF-Connecting-IP / X-Forwarded-For
   ORKS_RATE_PER_MIN               per-client budget for /orks/* and /demo/keys (default 30)
 """
 import hashlib
@@ -37,8 +38,6 @@ PORT = int(os.environ.get("PORT", "8080"))
 ISSUER = os.environ.get("ORKS_ISSUER", "localhost")
 BASE_URL = os.environ.get("ORKS_BASE_URL", f"http://127.0.0.1:{PORT}").rstrip("/")
 DELAY = max(1, min(int(os.environ.get("ORKS_QUARANTINE_DELAY_SECONDS", "86400")), 72 * 3600))
-OWNER_TOKEN = os.environ.get("ORKS_OWNER_TOKEN") or secrets.token_urlsafe(24)
-TRUST_PROXY = os.environ.get("ORKS_TRUST_PROXY") == "1"
 RATE_PER_MIN = int(os.environ.get("ORKS_RATE_PER_MIN", "30"))
 GLOBAL_PER_MIN = RATE_PER_MIN * 20
 MAX_BODY = 8192
@@ -47,7 +46,7 @@ MAX_KEYS = 500
 ACTIVE, QUARANTINED, REVOKED = "active", "quarantined", "revoked"
 
 _lock = threading.Lock()
-_keys = {}  # sha256(key) -> record; the key itself is never stored or logged
+_keys = {}  # sha256(key) -> record; keys and owner tokens are never stored or logged
 _buckets = {}  # client -> [tokens, last_refill]
 
 
@@ -154,11 +153,14 @@ def demo_mint(body):
     if policy not in (None, "immediate"):
         return 400, {"error": "invalid_self_revoke"}
     key = orks.mint(ISSUER, tag="test")
+    owner_token = secrets.token_urlsafe(32)
     with _lock:
         if len(_keys) >= MAX_KEYS:
-            return 503, {"error": "demo_key_limit_reached"}
-        _keys[fingerprint(key)] = {"state": ACTIVE, "self_revoke": policy, "hard_revoke_at": None, "report": {}}
-    return 201, {"key": key, "self_revoke": policy, "note": "demo key; guards nothing"}
+            return 503, {"error": "demo_mint_budget_exhausted"}
+        _keys[fingerprint(key)] = {"state": ACTIVE, "self_revoke": policy, "hard_revoke_at": None, "report": {},
+                                   "owner_hash": fingerprint(owner_token)}
+    return 201, {"key": key, "owner_token": owner_token, "self_revoke": policy,
+                 "note": "Demo key: guards nothing. The owner token is shown once."}
 
 
 def demo_resource(method, bearer):
@@ -177,16 +179,18 @@ def demo_resource(method, bearer):
 
 
 def demo_owner(action, body, bearer):
-    if not secrets.compare_digest(bearer or "", OWNER_TOKEN):
-        return 401, {"error": "unauthorized"}
     try:
         key = orks.parse(body.get("key"))
     except ValueError:
         return 400, {"error": "invalid_key"}
     with _lock:
         fp, rec = lookup(key.key)
-        if rec is None or rec["state"] != QUARANTINED:
-            return 409, {"error": "not_quarantined"}
+        # An unknown key and a wrong token are indistinguishable.
+        expected = rec["owner_hash"] if rec else "0" * 64
+        if not secrets.compare_digest(fingerprint(bearer or ""), expected) or rec is None:
+            return 401, {"error": "unauthorized"}
+        if rec["state"] != QUARANTINED:
+            return 409, {"error": "not_quarantined", "state": rec["state"]}
         if action == "expedite":
             rec["state"] = REVOKED
             notify(fp, "revoked", cause="owner_expedited")
@@ -206,10 +210,6 @@ class Handler(BaseHTTPRequestHandler):
         print(f"{self.client()} {self.command} {self.path.split('?')[0]} -> {args[1] if len(args) > 1 else ''}", flush=True)
 
     def client(self):
-        if TRUST_PROXY:
-            fwd = self.headers.get("CF-Connecting-IP") or self.headers.get("X-Forwarded-For", "").split(",")[0].strip()
-            if fwd:
-                return fwd
         return self.client_address[0]
 
     def bearer(self):
@@ -286,8 +286,8 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     if not orks.KEY_RE.fullmatch(f"orks_{ISSUER}_{'0' * 22}_000000"):
         sys.exit(f"ORKS_ISSUER {ISSUER!r} is not a lowercase RFC 1123 hostname")
-    httpd = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
-    print(f"ORKS PoC issuer={ISSUER} base={BASE_URL} quarantine_delay={DELAY}s owner_token={OWNER_TOKEN}", flush=True)
+    httpd = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
+    print(f"ORKS PoC issuer={ISSUER} base={BASE_URL} quarantine_delay={DELAY}s", flush=True)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
