@@ -123,7 +123,9 @@ step("Key is reported again; owner expedites", "`revoked`; key refused with 401"
 out = [f"### ORKS end-to-end demo against `{BASE}`", "",
        "| # | Step | Spec requires | Observed | Result |", "|---|---|---|---|---|"]
 out += [f"| {n} | {a} | {b} | {c} | {d} |" for n, a, b, c, d in rows]
-out += ["", f"**{len(rows) - failures} of {len(rows)} steps OK.**", ""]
+skipped = sum(1 for r in rows if r[4] == "skip")
+verdict = f"**{len(rows) - failures - skipped} passed, {failures} failed, {skipped} skipped.**"
+out += ["", verdict, ""]
 text = "\n".join(out)
 print(text)
 if os.environ.get("GITHUB_STEP_SUMMARY"):

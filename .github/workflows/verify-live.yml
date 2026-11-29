@@ -1,0 +1,39 @@
+name: Verify live ORKS demo
+
+# The Worker in worker/ is deployed by Cloudflare's GitHub integration (Workers Builds) on every
+# push to main. This workflow holds no credentials: after such a push it waits for that deploy
+# and then walks the full ORKS flow against the public endpoint with poc/demo.py.
+
+on:
+  push:
+    branches: [main]
+    paths: ["worker/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verify-live-orks
+  cancel-in-progress: true
+
+env:
+  # Set the repository variable ORKS_DEMO_URL to override (for example, a custom domain).
+  URL: ${{ vars.ORKS_DEMO_URL || 'https://orks-demo.6d6b68.workers.dev' }}
+
+jobs:
+  verify:
+    if: github.repository == '6d6b68/ORKS'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Give Cloudflare time to build and deploy
+        if: github.event_name == 'push'
+        run: sleep 150
+      - name: End-to-end demo against the live endpoint
+        run: |
+          echo "Checked **$URL** at commit \`${GITHUB_SHA::7}\`." >> "$GITHUB_STEP_SUMMARY"
+          python3 poc/demo.py "$URL"
