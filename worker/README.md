@@ -5,7 +5,7 @@ The always-on version of the proof of concept in [`../poc`](../poc): the same AP
 ## Deploy
 
 1. In Cloudflare, create an API token from the **Edit Cloudflare Workers** template, limited to the one account. Open **Workers & Pages** once so the account has a `workers.dev` subdomain.
-2. In this repository: **Settings → Environments → New environment** named `cloudflare-demo`. Limit it to the `main` branch, then add the secrets `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`.
+2. In this repository: **Settings → Environments → New environment** named `demo`. Limit it to the `main` branch, then add the secrets `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`.
 3. Merge to `main`, or run **Actions → Deploy ORKS demo Worker**. The workflow tests, deploys, then runs `poc/demo.py` against the live URL and reports it in the run summary.
 
 The issuer hostname is whatever the request arrived on, so it works at `orks-demo.<subdomain>.workers.dev` with no configuration. For a custom domain, add the route in `wrangler.jsonc`, set `ISSUER` to that hostname, and set the repository variable `ORKS_DEMO_URL`.

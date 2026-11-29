@@ -2,7 +2,7 @@ name: Deploy ORKS demo Worker
 
 # Deploys worker/ to Cloudflare when it changes on main, then checks the live endpoint.
 #
-# One-time setup (Settings -> Environments -> "cloudflare-demo", restricted to the main branch):
+# One-time setup (Settings -> Environments -> "demo", restricted to the main branch):
 #   secret CLOUDFLARE_API_TOKEN   token from the "Edit Cloudflare Workers" template, limited to one account
 #   secret CLOUDFLARE_ACCOUNT_ID  the account ID
 # Until both exist, pushes skip the deploy with a warning.
@@ -25,7 +25,7 @@ jobs:
     if: github.repository == '6d6b68/ORKS' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    environment: cloudflare-demo
+    environment: demo
     env:
       WRANGLER_SEND_METRICS: "false"
     steps:
@@ -38,7 +38,7 @@ jobs:
           if [[ -n $TOKEN && -n $ACCOUNT ]]; then
             echo "ready=true" >> "$GITHUB_OUTPUT"
           elif [[ $GITHUB_EVENT_NAME == workflow_dispatch ]]; then
-            echo "::error::Add CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID to the cloudflare-demo environment."; exit 1
+            echo "::error::Add CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID to the demo environment."; exit 1
           else
             echo "::warning::Cloudflare secrets are not set; skipping deploy."
           fi
