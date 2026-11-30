@@ -17,6 +17,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { mint, parse, randomBase62 } from "./orks.js";
 import { instructions } from "./instructions.js";
+import { DailyBudget, TokenBuckets } from "./limits.js";
 
 const MAX_BODY = 4096;
 const ACTIVE = "active", QUARANTINED = "quarantined", REVOKED = "revoked";
@@ -31,6 +32,31 @@ const HEADERS = {
   // No cookies or ambient credentials exist here, so any origin may call the API.
   "Access-Control-Allow-Origin": "*",
 };
+
+// Burst protection, per isolate. Checked before anything that costs a subrequest.
+const clientBursts = new TokenBuckets({ capacity: 60, refillPerSec: 1 }); // per client: 60 burst, 60/min
+const clientMints = new TokenBuckets({ capacity: 5, refillPerSec: 5 / 60 }); // per client: 5 burst, 5/min
+const allClients = new TokenBuckets({ capacity: 200, refillPerSec: 50, maxKeys: 1 }); // everyone together
+// When storage reports its daily budget spent, remember it here so further requests are refused
+// without calling storage at all. Re-checked at most once a minute.
+const budgetBlockedUntil = { orks: 0, demo: 0 };
+
+const tooMany = (retryAfter, error = "rate_limited", detail) =>
+  json(429, detail ? { error, detail } : { error }, { "Retry-After": String(retryAfter) });
+
+/** Run a storage call unless its class of operation is known to be over budget. Null = refused. */
+async function withBudget(cls, now, call) {
+  if (now < budgetBlockedUntil[cls]) return null;
+  const result = await call();
+  if (result && result.budget_exhausted) {
+    budgetBlockedUntil[cls] = now + Math.min(result.retry_after, 60);
+    return null;
+  }
+  return result;
+}
+
+const overBudget = () =>
+  tooMany(3600, "daily_budget_exhausted", "This demo has used its storage budget for today. It resets at 00:00 UTC.");
 
 const json = (status, body, extra = {}) =>
   new Response(JSON.stringify(body, null, 2) + "\n", { status, headers: { ...HEADERS, ...extra } });
@@ -173,8 +199,10 @@ async function handle(request, env) {
   }
 
   // Everything below reaches storage, so it is rate-limited per client first (§5.2).
+  // Cheapest checks first: in-memory buckets, then Cloudflare's limiter, then the storage budget.
   const client = request.headers.get("CF-Connecting-IP") ?? "unknown";
-  if (await limited(env.RL_API, client)) return json(429, { error: "rate_limited" }, { "Retry-After": "60" });
+  if (!clientBursts.take(client) || !allClients.take("*")) return tooMany(5);
+  if (await limited(env.RL_API, client)) return tooMany(60);
 
   const issuer = env.ISSUER_DO.get(env.ISSUER_DO.idFromName("issuer"));
   const now = Math.floor(Date.now() / 1000);
@@ -182,7 +210,9 @@ async function handle(request, env) {
   if (path === "/demo/resource") {
     const key = parse(bearer(request));
     if (!key) return json(401, { error: "unauthorized" });
-    const state = await issuer.stateOf(await sha256(key.key), now);
+    const fp = await sha256(key.key);
+    const state = await withBudget("demo", now, () => issuer.stateOf(fp, now));
+    if (state === null) return overBudget();
     if (state !== ACTIVE && state !== QUARANTINED) return json(401, { error: "unauthorized" });
     if (state === QUARANTINED && method === "POST") return json(403, { error: "key_quarantined", restriction: "read_only" });
     return json(200, { ok: true, key_state: state, operation: method === "POST" ? "write" : "read" });
@@ -196,7 +226,7 @@ async function handle(request, env) {
   if (!body) return json(400, { error: "invalid_request", detail: `JSON object body required (max ${MAX_BODY} bytes)` });
 
   if (path === "/demo/keys") {
-    if (await limited(env.RL_MINT, client)) return json(429, { error: "rate_limited" }, { "Retry-After": "60" });
+    if (!clientMints.take(client) || (await limited(env.RL_MINT, client))) return tooMany(60);
     if (body.self_revoke !== undefined && body.self_revoke !== null && body.self_revoke !== "immediate") {
       return json(400, { error: "invalid_self_revoke" });
     }
@@ -204,7 +234,9 @@ async function handle(request, env) {
     const ownerToken = randomBase62(43); // ~256 bits
     const selfRevoke = body.self_revoke === "immediate";
     const expiresAt = now + cfg.ttl;
-    const ok = await issuer.mint(await sha256(key), await sha256(ownerToken), selfRevoke, now, expiresAt);
+    const [fp, ownerHash] = [await sha256(key), await sha256(ownerToken)];
+    const ok = await withBudget("demo", now, () => issuer.mint(fp, ownerHash, selfRevoke, now, expiresAt));
+    if (ok === null) return overBudget();
     if (!ok) return json(503, { error: "demo_mint_budget_exhausted", detail: "try again later" }, { "Retry-After": "600" });
     return json(201, {
       key,
@@ -222,20 +254,26 @@ async function handle(request, env) {
   }
   const fp = await sha256(key.key);
 
-  if (path === "/orks/introspect") return json(200, await issuer.introspect(fp, now));
+  if (path === "/orks/introspect") {
+    const result = await withBudget("orks", now, () => issuer.introspect(fp, now));
+    return result ? json(200, result) : overBudget();
+  }
 
   if (path === "/orks/revoke") {
     if (body.mode !== undefined && body.mode !== "immediate" && body.mode !== "quarantine") {
       return json(400, { error: "invalid_mode" });
     }
-    return json(200, await issuer.revoke(fp, body.mode ?? null, cleanReport(body), now, cfg.delay));
+    const report = cleanReport(body);
+    const result = await withBudget("orks", now, () => issuer.revoke(fp, body.mode ?? null, report, now, cfg.delay));
+    return result ? json(200, result) : overBudget();
   }
 
   // Owner controls. An unknown key and a wrong token are indistinguishable.
   const token = bearer(request);
   const action = path.endsWith("/cancel") ? "cancel" : "expedite";
-  const result = await issuer.owner(fp, token ? await sha256(token) : "", action, body.acknowledge_leak === true, now);
-  return json(result.status, result.body);
+  const tokenHash = token ? await sha256(token) : "";
+  const result = await withBudget("demo", now, () => issuer.owner(fp, tokenHash, action, body.acknowledge_leak === true, now));
+  return result ? json(result.status, result.body) : overBudget();
 }
 
 export default {
@@ -265,7 +303,40 @@ export class Issuer extends DurableObject {
     this.sql.exec(`CREATE TABLE IF NOT EXISTS keys (
       fp TEXT PRIMARY KEY, owner_hash TEXT NOT NULL, state TEXT NOT NULL, self_revoke INTEGER NOT NULL,
       created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, hard_revoke_at INTEGER, report TEXT)`);
-    this.sql.exec("CREATE INDEX IF NOT EXISTS keys_created ON keys (created_at)");
+    this.sql.exec("DROP INDEX IF EXISTS keys_created");
+    // Running totals, so the mint caps cost two row reads instead of a scan of every key.
+    this.sql.exec("CREATE TABLE IF NOT EXISTS counters (name TEXT PRIMARY KEY, value INTEGER NOT NULL)");
+    if (this.counter("keys_total") === null) this.recount();
+    this.sql.exec("CREATE TABLE IF NOT EXISTS budget (day INTEGER PRIMARY KEY, orks INTEGER NOT NULL, demo INTEGER NOT NULL)");
+    const [row] = this.sql.exec("SELECT * FROM budget ORDER BY day DESC LIMIT 1").toArray();
+    // Daily cap on storage operations, kept below the free plan's Durable Object request quota.
+    this.budget = new DailyBudget(clampInt(env.DAILY_STORAGE_BUDGET, 80000, 2, 10_000_000), row?.day ?? 0, row ?? {});
+    this.unsaved = 0;
+  }
+
+  counter(name) {
+    return this.sql.exec("SELECT value FROM counters WHERE name = ?", name).toArray()[0]?.value ?? null;
+  }
+
+  recount() {
+    this.sql.exec("INSERT OR REPLACE INTO counters (name, value) SELECT 'keys_total', COUNT(*) FROM keys");
+  }
+
+  /** Count one operation against today's budget. Returns a refusal for the Worker, or null. */
+  spend(cls, now) {
+    const day = this.budget.day;
+    const wait = this.budget.spend(cls, now);
+    if (wait) return { budget_exhausted: true, retry_after: wait };
+    // Persisting every operation would itself burn the write quota; a restart loses at most 49 counts.
+    if (++this.unsaved >= 50 || day !== this.budget.day) this.saveBudget();
+    return null;
+  }
+
+  saveBudget() {
+    const { day, used } = this.budget;
+    this.sql.exec("INSERT OR REPLACE INTO budget (day, orks, demo) VALUES (?, ?, ?)", day, used.orks, used.demo);
+    this.sql.exec("DELETE FROM budget WHERE day < ?", day);
+    this.unsaved = 0;
   }
 
   notify(fp, event, fields = {}) {
@@ -290,29 +361,37 @@ export class Issuer extends DurableObject {
   }
 
   async mint(fp, ownerHash, selfRevoke, now, expiresAt) {
-    const [{ total, recent }] = this.sql
-      .exec("SELECT COUNT(*) AS total, COALESCE(SUM(created_at > ?), 0) AS recent FROM keys", now - 3600)
-      .toArray();
-    if (total >= Issuer.MAX_KEYS || recent >= Issuer.MAX_MINTS_PER_HOUR) return false;
+    const refused = this.spend("demo", now);
+    if (refused) return refused;
+    const hour = `mints:${Math.floor(now / 3600)}`; // per clock hour (UTC)
+    if ((this.counter("keys_total") ?? 0) >= Issuer.MAX_KEYS) return false;
+    if ((this.counter(hour) ?? 0) >= Issuer.MAX_MINTS_PER_HOUR) return false;
     this.sql.exec(
       "INSERT INTO keys (fp, owner_hash, state, self_revoke, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)",
       fp, ownerHash, ACTIVE, selfRevoke ? 1 : 0, now, expiresAt,
     );
+    for (const name of ["keys_total", hour]) {
+      this.sql.exec("INSERT INTO counters (name, value) VALUES (?, 1) ON CONFLICT (name) DO UPDATE SET value = value + 1", name);
+    }
     if ((await this.ctx.storage.getAlarm()) === null) await this.ctx.storage.setAlarm(Date.now() + 3600_000);
     return true;
   }
 
   stateOf(fp, now) {
-    return this.load(fp, now)?.state ?? "unknown";
+    return this.spend("demo", now) ?? this.load(fp, now)?.state ?? "unknown";
   }
 
   introspect(fp, now) {
+    const refused = this.spend("orks", now);
+    if (refused) return refused;
     const row = this.load(fp, now);
     if (!row) return { state: "unknown" };
     return row.state === QUARANTINED ? { state: row.state, hard_revoke_at: iso(row.hard_revoke_at) } : { state: row.state };
   }
 
   revoke(fp, requestedMode, report, now, delay) {
+    const refused = this.spend("orks", now);
+    if (refused) return refused;
     const row = this.load(fp, now);
     if (!row || row.state === REVOKED) {
       // Unknown and already-revoked keys get the same synthesized answer (§5.2).
@@ -339,6 +418,8 @@ export class Issuer extends DurableObject {
   }
 
   owner(fp, ownerHash, action, acknowledged, now) {
+    const refused = this.spend("demo", now);
+    if (refused) return refused;
     const row = this.load(fp, now);
     // Compare digests in constant time; a missing row is compared against a dummy.
     const expected = row?.owner_hash ?? "0".repeat(64);
@@ -369,8 +450,10 @@ export class Issuer extends DurableObject {
 
   async alarm() {
     const now = Math.floor(Date.now() / 1000);
+    this.saveBudget();
     this.sql.exec("DELETE FROM keys WHERE expires_at < ?", now - Issuer.RETAIN_AFTER_EXPIRY);
-    const [{ total }] = this.sql.exec("SELECT COUNT(*) AS total FROM keys").toArray();
-    if (total > 0) await this.ctx.storage.setAlarm(Date.now() + 3600_000);
+    this.sql.exec("DELETE FROM counters WHERE name LIKE 'mints:%' AND name != ?", `mints:${Math.floor(now / 3600)}`);
+    this.recount(); // the hourly scan keeps the running total honest
+    if (this.counter("keys_total") > 0) await this.ctx.storage.setAlarm(Date.now() + 3600_000);
   }
 }

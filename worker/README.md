@@ -118,7 +118,8 @@ Local: `npm ci && npm test && npx wrangler dev`, then `python3 ../poc/demo.py ht
 | Key storage | Keys and owner tokens are validated and hashed in the Worker. The Durable Object stores SHA-256 digests only. Nothing logs a key. |
 | Owner controls (§6.3) | Each key gets its own 256-bit owner token, shown once at mint. Wrong token and unknown key return the same `401`. |
 | Enumeration (§5.2) | Full key and valid checksum required before any lookup; unknown and already-revoked keys get an identical `200 accepted`. |
-| Abuse of open endpoints | Per-client limits (60 requests/min, 5 mints/min) on Cloudflare's rate limiter, plus hard caps in the Durable Object (300 mints/hour, 5,000 keys) that hold even if the per-client limiter is evaded. |
+| Abuse of open endpoints | Three layers. (1) In-memory limits in the Worker stop bursts the instant they arrive: 60 requests and 5 mints per client per minute, and 50 requests a second across all clients. (2) Cloudflare's rate limiter applies the same per-client limits across its network. (3) Hard caps in the Durable Object hold even if both are evaded: 300 mints per clock hour, 5,000 keys, and a daily budget of 80,000 storage operations. |
+| Revocation under attack | Demo routes (mint, resource, owner) may use at most half the daily storage budget; `/orks/revoke` and `/orks/introspect` may use all of it, so demo abuse cannot shut off revocation. |
 | Stale state | Demo keys expire after 24h and are purged a day later. Quarantine always ends in hard revoke (10 minutes here so visitors can watch it; the spec recommends 24h). |
 | Input | 4 KB body cap enforced on the stream, strict JSON, strict method and path matching, report fields validated and bounded. |
 | Browser surface | JSON only, `nosniff`, `default-src 'none'`, HSTS. CORS is open because there are no cookies or ambient credentials. |
@@ -127,5 +128,7 @@ Local: `npm ci && npm test && npx wrangler dev`, then `python3 ../poc/demo.py ht
 ## Known limits
 
 - Minting is deliberately open, so a distributed client can exhaust the hourly mint budget and stop new keys being issued until it refills. Existing keys and the revocation endpoints are unaffected.
-- Cloudflare's rate limiter counts per location and is eventually consistent; treat the per-client numbers as approximate.
+- The in-memory limits are per Worker instance and Cloudflare's rate limiter is eventually consistent, so the per-client numbers are approximate under distributed load. The Durable Object caps are exact.
+- When the daily storage budget is spent, stateful routes answer `429 daily_budget_exhausted` until 00:00 UTC. Discovery keeps working.
+- Nothing inside a Worker can cap how many requests reach it. A large enough flood can still use up the plan's daily Worker request quota; preventing that needs edge rate-limiting rules, which require a custom domain.
 - Owner notification is a log line. Constraints other than expiry (§8), the report tier (§11.7), CAEP events (§11.8) and opaque tokens (§11.13) are not implemented.
