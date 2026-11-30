@@ -25,6 +25,9 @@
     "ISSUER": "",
     // Short so visitors can watch ACTIVE -> QUARANTINED -> REVOKED. The spec recommends 86400.
     "QUARANTINE_DELAY_SECONDS": "600",
-    "KEY_TTL_SECONDS": "86400"
+    "KEY_TTL_SECONDS": "86400",
+    // Daily cap on storage operations (resets 00:00 UTC). Demo routes may use half; revoke and
+    // introspect may use all of it. Keep below the plan's Durable Object request quota.
+    "DAILY_STORAGE_BUDGET": "80000"
   }
 }

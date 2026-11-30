@@ -104,7 +104,8 @@ Endpoints
          POST /demo/owner/cancel             { key, acknowledge_leak: true }  (Authorization: Bearer <owner_token>)
          POST /demo/owner/expedite           { key }                          (Authorization: Bearer <owner_token>)
 
-Limits: 60 requests and 5 mints per minute per client; request bodies up to 4 KB.
+Limits: 60 requests and 5 mints per minute per client; 300 mints per hour and a daily
+storage budget across all clients (429 or 503 when reached); request bodies up to 4 KB.
 Send "Accept: application/json" to this URL for a machine-readable index.
 `;
 }
